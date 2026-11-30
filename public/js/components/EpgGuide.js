@@ -625,8 +625,13 @@ class EpgGuide {
      */
     attachRowListeners(row) {
         // Program click handlers
+        // Fork: a program airing now (or a cell with no EPG data) plays the channel;
+        // past/future programs show their details.
         row.querySelectorAll('.epg-program').forEach(prog => {
-            prog.addEventListener('click', () => this.showProgramDetails(prog.dataset));
+            prog.addEventListener('click', () => {
+                if (this.isLiveNow(prog.dataset)) this.playChannelById(row.dataset.channelId);
+                else this.showProgramDetails(prog.dataset);
+            });
         });
 
         const info = row.querySelector('.epg-channel-info');
@@ -918,6 +923,23 @@ class EpgGuide {
         modal.classList.add('active');
         document.getElementById('modal-close').onclick = () => modal.classList.remove('active');
         modal.querySelector('.modal-close').onclick = () => modal.classList.remove('active');
+    }
+
+    /** True if the program is airing at the moment of the call (no data counts as live). */
+    isLiveNow({ start, stop } = {}) {
+        if (!start || !stop) return true;
+        const now = Date.now();
+        const s = Date.parse(start), e = Date.parse(stop);
+        if (Number.isNaN(s) || Number.isNaN(e)) return true;
+        return s <= now && now < e;
+    }
+
+    /** Play a specific channel (by id, so duplicate names pick the right feed) and switch to Live TV. */
+    async playChannelById(channelId) {
+        const list = window.app?.channelList;
+        if (!list || !channelId) return;
+        await list.selectChannel({ channelId });
+        document.querySelector('[data-page="live"]')?.click();
     }
 
     /**

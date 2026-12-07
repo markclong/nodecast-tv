@@ -119,9 +119,10 @@ test('remux filters only AAC output tracks and rejects malformed codec hints', a
     const url = `${base}/api/remux?url=http%3A%2F%2Fprovider.test%2Fmedia.ts`;
     assert.equal((await request(`${url}&audioCodecs=mp3%2CAAC%2Cunknown%2Caac%2Cac3`)).status, 200);
     const args = calls.at(-1).args;
-    assert.equal(args[args.indexOf('-bsf:a:1') + 1], 'aac_adtstoasc');
-    assert.equal(args[args.indexOf('-bsf:a:3') + 1], 'aac_adtstoasc');
-    assert.equal(args.filter(arg => arg.startsWith('-bsf:a')).length, 2);
+    // Audio is re-encoded (HE-AAC stream copy breaks in browsers), so no ADTS filter.
+    assert.equal(args[args.indexOf('-c:a') + 1], 'aac');
+    assert.ok(args.indexOf('-c:a') > args.indexOf('-c'), 'audio codec must follow the stream-copy default');
+    assert.equal(args.filter(arg => arg.startsWith('-bsf:a')).length, 0);
     for (const query of ['audioCodecs=aac&audioCodecs=mp3', 'audioCodecs[x]=aac',
         'audioCodecs=aac,,mp3', 'audioCodecs=-i',
         `audioCodecs=${Array(17).fill('aac').join(',')}`]) {
@@ -154,6 +155,34 @@ function runFFmpeg(binary, args) {
             resolve({ code, signal, timedOut, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString() });
         });
     });
+}
+
+// For each esds box, whether its DecoderConfigDescriptor (0x04) carries a
+// DecoderSpecificInfo (0x05), i.e. the AudioSpecificConfig.
+function audioSpecificConfigs(mp4) {
+    const found = [];
+    const descriptor = (buf, pos) => {
+        const tag = buf[pos++];
+        let length = 0;
+        for (let i = 0; i < 4; i++) {
+            const byte = buf[pos++];
+            length = (length << 7) | (byte & 0x7f);
+            if (!(byte & 0x80)) break;
+        }
+        return { tag, start: pos, end: pos + length };
+    };
+    for (let at = mp4.indexOf('esds'); at >= 0; at = mp4.indexOf('esds', at + 4)) {
+        const box = mp4.subarray(at - 4, at - 4 + mp4.readUInt32BE(at - 4));
+        const es = descriptor(box, 12);
+        if (es.tag !== 0x03) { found.push(false); continue; }
+        const flags = box[es.start + 2];
+        let pos = es.start + 3 + (flags & 0x80 ? 2 : 0) + (flags & 0x20 ? 2 : 0);
+        if (flags & 0x40) pos += 1 + box[pos];
+        const config = descriptor(box, pos);
+        found.push(config.tag === 0x04 && config.end > config.start + 13
+            && descriptor(box, config.start + 13).tag === 0x05);
+    }
+    return found;
 }
 
 const ffmpeg = findFFmpeg();
@@ -212,6 +241,9 @@ test('real FFmpeg remuxes encrypted HLS over HTTP and blocks local HLS segments'
                 assert.equal(result.code, 0, `${file} (${ffmpeg}, signal=${result.signal}): ${result.stderr}`);
                 assert.ok(result.stdout.includes(Buffer.from('ftyp')), `${file}: no MP4 output`);
                 assert.ok(result.stdout.includes(Buffer.from('mdat')), `${file}: no media packets`);
+                // Firefox cannot decode MP4 audio whose esds lacks an AudioSpecificConfig.
+                const configs = audioSpecificConfigs(result.stdout);
+                assert.ok(configs.length > 0 && configs.every(Boolean), `${file}: esds without AudioSpecificConfig`);
                 if (file === 'mixed.ts') {
                     const output = path.join(dir, 'mixed.mp4');
                     fs.writeFileSync(output, result.stdout);

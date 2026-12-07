@@ -211,7 +211,8 @@ test('real FFmpeg probes, remuxes and transcodes only the requested MPEG-TS prog
         const streams = JSON.parse(details.stdout).streams;
         assert.equal(streams.filter(stream => stream.codec_type === 'video').length, 1);
         assert.equal(streams.find(stream => stream.codec_type === 'video').width, width);
-        assert.deepEqual(streams.filter(stream => stream.codec_type === 'audio').map(stream => stream.codec_name), [audio]);
+        // Remux re-encodes every audio track to AAC for browser playback.
+        assert.deepEqual(streams.filter(stream => stream.codec_type === 'audio').map(stream => stream.codec_name), ['aac']);
         run(['-i', output, '-map', '0:v', '-map', '0:a', '-f', 'null', '-']);
     }
     for (const endpoint of ['probe', 'remux']) {

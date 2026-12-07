@@ -9,9 +9,14 @@ function parseAudioCodecs(value) {
     return codecs;
 }
 
+// Audio is always re-encoded to AAC-LC. With -movflags empty_moov the MP4 header is
+// written before aac_adtstoasc has produced the AudioSpecificConfig, so a stream copy
+// leaves the esds box without one (ffprobe reports profile -1). Chrome guesses the
+// config; Firefox plays video with no sound, and HE-AAC feeds decode as noise. The AAC
+// encoder sets its config up front. Stereo AAC is cheap, and this also makes MP3/AC3/
+// EAC3 tracks playable. Codec hints are still validated by parseAudioCodecs.
 function audioFilterArgs(codecs) {
-    return codecs.flatMap((codec, index) => codec === 'aac'
-        ? [`-bsf:a:${index}`, 'aac_adtstoasc'] : []);
+    return ['-c:a', 'aac', '-b:a', '192k'];
 }
 
 module.exports = { parseAudioCodecs, audioFilterArgs };

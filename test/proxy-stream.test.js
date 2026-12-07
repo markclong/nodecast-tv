@@ -120,3 +120,61 @@ test('one transient upstream error is retried; malformed query values return 400
     }
     assert.equal(calls, 2);
 });
+
+function loadBalancedEdges(t, { failEdge } = {}) {
+    const hits = { lb: 0, a: 0, b: 0 };
+    let next = 0;
+    return fixture(t, (req, res) => {
+        if (req.url === '/live/stream.m3u8') {
+            hits.lb++;
+            res.writeHead(302, { Location: `/${next++ % 2 ? 'edge-b' : 'edge-a'}/stream.m3u8` });
+            return res.end();
+        }
+        const edge = req.url.startsWith('/edge-a/') ? 'a' : 'b';
+        hits[edge]++;
+        if (failEdge?.() === edge) { res.writeHead(404); return res.end('gone'); }
+        if (req.url.endsWith('.ts')) return res.end(`segment-from-${edge}`);
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+        res.end(`#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:${edge === 'a' ? 100 : 5}\n#EXTINF:10,\nseg-${edge}.ts\n`);
+    }).then(f => ({ ...f, hits }));
+}
+
+test('HLS playlist reloads stay on the edge the first redirect chose', async t => {
+    proxyStream.edgePins.clear();
+    t.after(() => proxyStream.edgePins.clear());
+    const { proxy, upstream, hits } = await loadBalancedEdges(t);
+    for (let i = 0; i < 3; i++) {
+        const manifest = await (await fetch(proxy('/live/stream.m3u8'))).text();
+        assert.ok(manifest.includes('MEDIA-SEQUENCE:100'), `reload ${i} left edge A`);
+        assert.ok(manifest.includes(encodeURIComponent(upstream + '/edge-a/seg-a.ts')));
+    }
+    assert.deepEqual(hits, { lb: 1, a: 3, b: 0 });
+    assert.equal(proxyStream.edgePins.get(upstream + '/live/stream.m3u8').target, upstream + '/edge-a/stream.m3u8');
+});
+
+test('a failed pinned edge is dropped and the playlist is resolved again', async t => {
+    proxyStream.edgePins.clear();
+    t.after(() => proxyStream.edgePins.clear());
+    let failing = null;
+    const { proxy, upstream, hits } = await loadBalancedEdges(t, { failEdge: () => failing });
+    await (await fetch(proxy('/live/stream.m3u8'))).text();
+    failing = 'a';
+    const response = await fetch(proxy('/live/stream.m3u8'));
+    assert.equal(response.status, 200);
+    assert.ok((await response.text()).includes('MEDIA-SEQUENCE:5'));
+    assert.deepEqual(hits, { lb: 2, a: 2, b: 1 });
+    assert.equal(proxyStream.edgePins.get(upstream + '/live/stream.m3u8').target, upstream + '/edge-b/stream.m3u8');
+});
+
+test('idle edge pins expire, and segments and direct playlists are never pinned', async t => {
+    proxyStream.edgePins.clear();
+    t.after(() => proxyStream.edgePins.clear());
+    const { proxy, upstream, hits } = await loadBalancedEdges(t);
+    await (await fetch(proxy('/live/stream.m3u8'))).text();
+    proxyStream.edgePins.get(upstream + '/live/stream.m3u8').usedAt -= proxyStream.EDGE_PIN_IDLE_MS + 1;
+    assert.ok((await (await fetch(proxy('/live/stream.m3u8'))).text()).includes('MEDIA-SEQUENCE:5'));
+    assert.equal(hits.lb, 2);
+    assert.equal(await (await fetch(proxy('/edge-a/seg-a.ts'))).text(), 'segment-from-a');
+    await (await fetch(proxy('/edge-b/stream.m3u8'))).text();
+    assert.deepEqual([...proxyStream.edgePins.keys()], [upstream + '/live/stream.m3u8']);
+});

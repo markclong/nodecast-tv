@@ -4,6 +4,31 @@ const { validateHttpUrl } = require('./urlSecurity');
 
 const MAX_HLS_MANIFEST_BYTES = 5 * 1024 * 1024;
 
+// Some providers (Xtream panels behind a load balancer) redirect every playlist
+// request to a different edge server, and the edges are not in sync: a reload
+// can move the live window backwards or forwards, which plays as stutter and
+// jumps. Once a playlist URL redirects, later reloads of it go straight to the
+// edge that answered first. A pin is dropped when that edge fails or the
+// playlist goes unrequested for EDGE_PIN_IDLE_MS, and the original URL is then
+// resolved again.
+const EDGE_PIN_IDLE_MS = 60 * 1000;
+const EDGE_PIN_LIMIT = 256;
+const edgePins = new Map();
+
+function pinnedEdge(url, now = Date.now()) {
+    const pin = edgePins.get(url);
+    if (!pin) return null;
+    if (now - pin.usedAt > EDGE_PIN_IDLE_MS) { edgePins.delete(url); return null; }
+    pin.usedAt = now;
+    return pin.target;
+}
+
+function pinEdge(url, target, now = Date.now()) {
+    edgePins.delete(url);
+    if (edgePins.size >= EDGE_PIN_LIMIT) edgePins.delete(edgePins.keys().next().value);
+    edgePins.set(url, { target, usedAt: now });
+}
+
 async function* prepend(first, iterator) {
     try {
         yield first;
@@ -61,6 +86,7 @@ async function proxyStream(req, res) {
     }
 
     let lastError;
+    let pinned = pinnedEdge(url);
     for (let attempt = 1; attempt <= 2; attempt++) {
         if (res.destroyed) return;
         const controller = new AbortController();
@@ -77,7 +103,15 @@ async function proxyStream(req, res) {
             };
             const range = req.get('range');
             if (range) headers.Range = range;
-            const upstream = await fetch(url, { headers, signal: controller.signal });
+            const upstream = await fetch(pinned || url, { headers, signal: controller.signal });
+            if (pinned && !upstream.ok) {
+                // The pinned edge is gone or its token expired: resolve the original URL again.
+                await upstream.body?.cancel();
+                edgePins.delete(url);
+                pinned = null;
+                attempt--;
+                continue;
+            }
             if (upstream.status >= 500 && attempt < 2) {
                 await upstream.body?.cancel();
                 await new Promise(resolve => setTimeout(resolve, 500));
@@ -117,7 +151,9 @@ async function proxyStream(req, res) {
                 res.removeHeader('Content-Length');
                 res.removeHeader('Content-Range');
                 res.set('Content-Type', 'application/vnd.apple.mpegurl');
-                return res.send(rewriteManifest(manifest, upstream.url || url, `${req.baseUrl}/stream`));
+                const source = upstream.url || pinned || url;
+                if (source !== url) pinEdge(url, source);
+                return res.send(rewriteManifest(manifest, source, `${req.baseUrl}/stream`));
             }
             res.set('Content-Type', type);
             await pipeline(Readable.from(prepend(first, iterator), { objectMode: false }), res);
@@ -129,6 +165,12 @@ async function proxyStream(req, res) {
             res.removeHeader('Content-Length');
             res.removeHeader('Content-Range');
             if (error.statusCode) return res.status(error.statusCode).json({ error: error.message });
+            if (pinned) {
+                edgePins.delete(url);
+                pinned = null;
+                attempt--;
+                continue;
+            }
             if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 500));
         } finally {
             res.off('close', abort);
@@ -139,3 +181,5 @@ async function proxyStream(req, res) {
 }
 
 module.exports = proxyStream;
+module.exports.edgePins = edgePins;
+module.exports.EDGE_PIN_IDLE_MS = EDGE_PIN_IDLE_MS;
